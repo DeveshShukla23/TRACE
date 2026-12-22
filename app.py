@@ -1,3 +1,4 @@
+import html
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -57,6 +58,11 @@ def render_plotly_dark(fig):
         )
     )
     return fig
+
+
+def safe_text(text):
+    # Stops AI text or file values from breaking the page layout
+    return html.escape(str(text)).replace("$", "&#36;").replace("\n", "<br>")
 
 
 def render_header():
@@ -390,7 +396,7 @@ def render_column_report(report, anomalies_df, df, column_info, level_shift_anom
                     </span>
                 </div>
             """, unsafe_allow_html=True)
-        st.markdown(f'<div class="trace-report-box">{report_text}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="trace-report-box">{safe_text(report_text)}</div>', unsafe_allow_html=True)
         top_dim = evidence.get("top_dimension_driver")
         top_metric = evidence.get("top_metric_driver")
         if top_dim or top_metric:
@@ -526,7 +532,7 @@ def render_sidebar(df, column_info, quality_report, anomaly_counts):
                 letter-spacing:1px; color:#333333; margin-top:1rem; line-height:2;">
                 TRACE v1.0<br>
                 AI ROOT CAUSE ANALYZER<br>
-                POWERED BY LLAMA 3.3 70B<br>
+                POWERED BY GPT-OSS 120B<br>
                 © 2026 DEVESH SHUKLA
             </div>
         """, unsafe_allow_html=True)
@@ -627,7 +633,7 @@ def main():
         st.markdown('<div class="trace-section-title">03 — EXECUTIVE SUMMARY</div>', unsafe_allow_html=True)
         st.markdown(f"""
             <div class="trace-report-box" style="border-color:#333333; margin-bottom:1.5rem;">
-                {full_report.get('executive_summary','')}
+                {safe_text(full_report.get('executive_summary',''))}
             </div>
         """, unsafe_allow_html=True)
         st.markdown("<hr>", unsafe_allow_html=True)
