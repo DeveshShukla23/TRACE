@@ -1,12 +1,15 @@
 import os
 import time
 import json
+import re
 from groq import Groq
 from dotenv import load_dotenv
 
 load_dotenv()
 
-MAX_EVIDENCE_CHARS = 1500
+# To switch models later, set GROQ_MODEL in Streamlit secrets. No code change needed.
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+MAX_EVIDENCE_CHARS = 4000
 DISCLAIMER = (
     "\n\n---\n"
     "⚠ AI-Generated Report: This analysis was produced automatically from statistical findings. "
@@ -18,7 +21,7 @@ def get_groq_client():
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise ValueError("GROQ_API_KEY not found in environment variables.")
-    return Groq(api_key=api_key)
+    return Groq(api_key=api_key, max_retries=0)
 
 
 def truncate_evidence(evidence_str, max_chars=MAX_EVIDENCE_CHARS):
@@ -31,28 +34,29 @@ def truncate_evidence(evidence_str, max_chars=MAX_EVIDENCE_CHARS):
     return truncated + "\n[Evidence truncated to fit token limit — key findings preserved above]"
 
 
+def to_json(data):
+    # Converts numpy values to plain numbers before sending them to the model
+    return json.dumps(data, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+
+
 def validate_output(report, evidence):
     if not report or len(report.strip()) < 50:
         return False, "Report too short — likely incomplete generation"
-    key_numbers = []
-    try:
-        if isinstance(evidence, dict):
-            worst = evidence.get("worst_point", {})
-            if worst:
-                val = worst.get("value")
-                if val is not None:
-                    key_numbers.append(str(round(float(val), 1)))
-                dev = worst.get("deviation_from_mean_pct")
-                if dev is not None:
-                    key_numbers.append(str(round(float(dev), 1)))
-    except Exception:
-        pass
-    if not key_numbers:
+    worst = evidence.get("worst_point") or {}
+    expected = [
+        abs(float(worst[k]))
+        for k in ("value", "deviation_from_mean_pct")
+        if worst.get(k) is not None
+    ]
+    if not expected:
         return True, None
-    found = sum(1 for num in key_numbers if num in report)
-    if found == 0 and len(key_numbers) >= 2:
-        return False, "Report does not contain key statistical values — possible hallucination"
-    return True, None
+    # Compare as numbers, so "125,000" matches 125000.0 and "45.2% drop" matches -45.2
+    found = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", re.sub(r"(?<=\d)[,\u202f\u00a0](?=\d)", "", report))]
+    for target in expected:
+        tolerance = max(0.5, target * 0.005)
+        if any(abs(n - target) <= tolerance for n in found):
+            return True, None
+    return False, "Report does not contain key statistical values — possible hallucination"
 
 
 def build_fallback_report(col, evidence):
@@ -121,27 +125,39 @@ def build_fallback_report(col, evidence):
 
 
 def call_groq_with_retry(client, messages, max_tokens, max_retries=3):
-    delay = 2
     last_error = None
     for attempt in range(max_retries):
+        wait_time = 2 * (2 ** attempt)
         try:
             response = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=MODEL,
                 messages=messages,
                 temperature=0.2,
-                max_tokens=max_tokens
+                # Includes the model's hidden thinking tokens, so keep it generous
+                max_completion_tokens=max_tokens,
+                extra_body={"reasoning_effort": "low", "include_reasoning": False}
+                if MODEL.startswith("openai/gpt-oss") else None
             )
-            return response.choices[0].message.content.strip()
+            content = (response.choices[0].message.content or "").strip()
+            if content:
+                return content
+            last_error = "Model returned an empty response"
         except Exception as e:
             last_error = str(e)
-            error_str = str(e).lower()
-            if "429" in error_str or "rate limit" in error_str:
-                wait_time = delay * (2 ** attempt)
-                time.sleep(wait_time)
-            elif "401" in error_str or "invalid api key" in error_str:
-                raise ValueError("Invalid Groq API key — check your .env file")
-            else:
-                time.sleep(delay)
+            status = getattr(e, "status_code", None)
+            if status == 401:
+                raise ValueError("Invalid Groq API key")
+            if status in (400, 403, 404, 413):
+                raise  # retrying will not fix these
+            if status == 429:
+                try:
+                    wait_time = float(e.response.headers.get("retry-after", wait_time))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                if wait_time > 60:
+                    raise  # daily limit reached, do not freeze the app
+        if attempt < max_retries - 1:
+            time.sleep(wait_time)
     raise Exception(f"Groq API failed after {max_retries} attempts: {last_error}")
 
 
@@ -292,6 +308,8 @@ STRICT RULES:
 - Do not invent assume or add any information not present
 - Use specific numbers from the findings
 - Write in plain business English with no technical jargon
+- Plain text only. No tables, no markdown, no bold, no # headings
+- Drivers are statistical links, not proven causes. Say "linked to", not "caused by"
 - Structure your response with these exact sections:
   1. SUMMARY (2-3 sentences — what happened and how severe)
   2. ROOT CAUSE (what drove this anomaly based on the evidence)
@@ -315,6 +333,7 @@ def narrate_column(
     cross_column_anomalies,
     client
 ):
+    evidence = {}
     try:
         evidence = build_anomaly_evidence(
             col,
@@ -327,7 +346,7 @@ def narrate_column(
             cross_column_anomalies
         )
 
-        evidence_str = truncate_evidence(str(evidence))
+        evidence_str = truncate_evidence(to_json(evidence))
         prompt = build_narrator_prompt(evidence_str)
 
         messages = [
@@ -343,7 +362,7 @@ def narrate_column(
             {"role": "user", "content": prompt}
         ]
 
-        report = call_groq_with_retry(client, messages, max_tokens=600)
+        report = call_groq_with_retry(client, messages, max_tokens=1500)
         is_valid, validation_warning = validate_output(report, evidence)
 
         if not is_valid:
@@ -366,12 +385,12 @@ def narrate_column(
         }
 
     except Exception as e:
-        fallback = build_fallback_report(col, {})
+        print(f"[TRACE] LLM report failed for {col}: {e}")
         return {
             "column": col,
-            "report": fallback,
-            "evidence": {},
-            "status": "error",
+            "report": build_fallback_report(col, evidence),
+            "evidence": evidence,
+            "status": "fallback" if evidence else "error",
             "error": str(e)
         }
 
@@ -418,13 +437,14 @@ def build_executive_summary(all_reports, volume_anomalies, level_shift_anomalies
             ]
         }
 
-        evidence_str = truncate_evidence(str(summary_evidence), max_chars=1000)
+        evidence_str = truncate_evidence(to_json(summary_evidence), max_chars=1500)
 
         exec_prompt = f"""You are a senior data analyst writing an executive summary.
 
 STRICT RULES:
 - Only use the information provided below
 - Be direct and concise — maximum 4 sentences
+- Plain text only, no markdown
 - Lead with the most critical finding
 - End with one clear recommended action
 
@@ -441,11 +461,12 @@ Write the executive summary now."""
             {"role": "user", "content": exec_prompt}
         ]
 
-        summary = call_groq_with_retry(client, messages, max_tokens=250)
+        summary = call_groq_with_retry(client, messages, max_tokens=1000)
         summary += DISCLAIMER
         return summary
 
     except Exception as e:
+        print(f"[TRACE] Executive summary failed: {e}")
         critical = [r["column"] for r in all_reports if r.get("evidence", {}).get("most_severe") == "Critical"]
         fallback_summary = (
             f"Analysis complete. {len(all_reports)} column(s) contain anomalies. "
